@@ -1,0 +1,107 @@
+name: Publish Lore Server
+
+on:
+  schedule:
+    - cron: '17 20 * * *' # 04:17 Asia/Taipei
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish.yml
+      - .github/scripts/plan-images.sh
+      - .gitmodules
+      - lore
+
+permissions: {}
+
+concurrency:
+  group: publish-lore-server
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Update the Lore submodule and fetch release tags
+        run: |
+          git submodule update --init --remote -- lore
+          git -C lore fetch --force --tags origin
+          git add -- lore
+          if ! git diff --cached --quiet -- lore; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "chore: update Lore to $(git -C lore rev-parse --short HEAD)" -- lore
+            git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+          fi
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Find missing or outdated images
+        id: plan
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lore-server"
+          matrix=$(bash .github/scripts/plan-images.sh "$image")
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: sync
+    if: needs.sync.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.sync.outputs.matrix) }}
+    name: Publish ${{ matrix.tag }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.sync.outputs.image }}:${{ matrix.tag }}
+      REVISION: ${{ matrix.sha }}
+      VERSION: ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: EpicGames/lore
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+
+      - name: Build from the selected Lore commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          printf '\n.git\n' >> .dockerignore
+          printf '\nCOPY LICENSE /usr/share/doc/loreserver/LICENSE\n' >> lore-server/Dockerfile
+          docker buildx build --platform linux/amd64 --load --provenance=false \
+            --file lore-server/Dockerfile --tag "$IMAGE" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=MIT" .
+
+      - name: Check the server executable
+        run: timeout 30s docker run --rm --network none "$IMAGE" --help
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push to GitHub Container Registry
+        run: docker push "$IMAGE"
